@@ -67,7 +67,7 @@ val BgCard = Color(0xFF0E0A0D)
 val TextDim = Color(0xFF8A7A80)
 val OkGreen = Color(0xFF22A55B)
 val ErrRed = Color(0xFFE5484D)
-const val BASE_URL = "https://nikeboss-messenger-2.duckdns.org"
+const val BASE_URL = "https://nexus-messenger.duckdns.org"
 
 data class AppColors(val bg: Color, val card: Color, val text: Color, val dim: Color, val accent: Color, val isLight: Boolean)
 

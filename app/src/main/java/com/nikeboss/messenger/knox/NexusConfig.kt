@@ -62,7 +62,7 @@ object ConfigOps {
     /** Импорт из JSON. Возвращает конфиг или ошибку. Неуказанные поля берутся по умолчанию. */
     fun parse(json: String): Pair<NexusConfig?, String?> {
         return try {
-            if (!JsonParser.parseString(json).isJsonObject) return null to "ожидается JSON-объект"
+            if (!JsonParser().parse(json).isJsonObject) return null to "ожидается JSON-объект"
             val cfg = gson.fromJson(json, NexusConfig::class.java) ?: return null to "пустой JSON"
             val err = validate(cfg)
             if (err != null) null to err else cfg to null
