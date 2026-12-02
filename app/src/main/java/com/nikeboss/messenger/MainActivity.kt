@@ -67,11 +67,12 @@ val BgCard = Color(0xFF0E0A0D)
 val TextDim = Color(0xFF8A7A80)
 val OkGreen = Color(0xFF22A55B)
 val ErrRed = Color(0xFFE5484D)
-const val BASE_URL = "https://nexus-messenger.duckdns.org"
+val BASE_URL: String get() = AppSettings.serverUrl()
 
 data class AppColors(val bg: Color, val card: Color, val text: Color, val dim: Color, val accent: Color, val isLight: Boolean)
 
-fun getColors(theme: String): AppColors = when (theme) {
+fun getColors(theme: String, dir: File? = null): AppColors = when (theme) {
+    "custom" -> if (dir != null) customColors(dir) else getColors("neon")
     "light" -> AppColors(Color(0xFFF4F5F9), Color.White, Color(0xFF1B1E25), Color(0xFF6B7280), Color(0xFF2F6BFF), true)
     "dark" -> AppColors(Color(0xFF101216), Color(0xFF1A1D23), Color(0xFFECEFF4), Color(0xFF8B93A1), Color(0xFF4C8DFF), false)
     "cyber" -> AppColors(Color(0xFF0A0F0A), Color(0xFF0D1A0D), Color(0xFFE0FFE0), Color(0xFF5A8A5A), Color(0xFF00FF41), false)
@@ -81,9 +82,11 @@ fun getColors(theme: String): AppColors = when (theme) {
 
 private val sharedApi: ApiService by lazy {
     val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .addInterceptor(RetryInterceptor())
         .build()
     Retrofit.Builder()
         .baseUrl(BASE_URL)
@@ -101,6 +104,7 @@ fun jsonBody(vararg pairs: Pair<String, Any>) =
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppSettings.init(filesDir)
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -111,6 +115,11 @@ class MainActivity : ComponentActivity() {
         }
         setContent { NikeBossApp() }
     }
+
+    override fun onResume() {
+        super.onResume()
+        ThemeBus.bump()
+    }
 }
 
 @Composable
@@ -119,8 +128,17 @@ fun NikeBossApp() {
     val prefs = remember { context.getSharedPreferences("NikeBossSettings", Context.MODE_PRIVATE) }
     var token by remember { mutableStateOf(prefs.getString("token", null)) }
     var username by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
-    var theme by remember { mutableStateOf(prefs.getString("theme", "neon") ?: "neon") }
-    val colors = getColors(theme)
+    var theme by remember { mutableStateOf(ThemeBus.readTheme(context.filesDir, prefs.getString("theme", "neon") ?: "neon")) }
+    val resumeTick = ThemeBus.tick
+    LaunchedEffect(resumeTick) {
+        val t = withContext(Dispatchers.IO) { ThemeBus.readTheme(context.filesDir, theme) }
+        if (t != theme) theme = t
+        if (withContext(Dispatchers.IO) { AppSettings.consumeLogout(context.filesDir) }) {
+            token = null; username = ""
+            prefs.edit().remove("token").remove("username").apply()
+        }
+    }
+    val colors = if (theme == "custom") remember(theme, resumeTick) { customColors(context.filesDir) } else getColors(theme)
 
     var crashLog by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
@@ -148,11 +166,39 @@ fun NikeBossApp() {
             else -> MainScreen(t, username, colors, theme, { nt -> 
                 theme = nt
                 prefs.edit().putString("theme", nt).apply()
+                ThemeBus.writeTheme(context.filesDir, nt)
             }) {
                 token = null; username = ""
                 prefs.edit().remove("token").remove("username").apply()
             }
         }
+    }
+}
+
+fun onAccent(accent: Color): Color =
+    if ((accent.red * 0.299f + accent.green * 0.587f + accent.blue * 0.114f) > 0.6f) Color(0xFF05070C) else Color.White
+
+@Composable
+fun NexusMark(size: Int, accent: Color, dim: Color, tagline: String? = null) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.size((size / 3).dp).clip(CircleShape).background(accent))
+            Spacer(Modifier.width((size / 3).dp))
+            Text("NEXUS", fontSize = size.sp, fontWeight = FontWeight.Black, color = accent, letterSpacing = (size / 6).sp)
+        }
+        if (tagline != null) {
+            Spacer(Modifier.height(4.dp))
+            Text(tagline, color = dim, fontSize = 12.sp, letterSpacing = 2.sp)
+        }
+    }
+}
+
+@Composable
+fun GridBackdrop(accent: Color) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val gridSize = 40.dp.toPx(); val color = accent.copy(alpha = 0.05f)
+        var x = 0f; while (x < size.width) { drawLine(color, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx()); x += gridSize }
+        var y = 0f; while (y < size.height) { drawLine(color, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()); y += gridSize }
     }
 }
 
@@ -188,22 +234,27 @@ fun LoginScreen(colors: AppColors, onLoginSuccess: (String, String) -> Unit) {
                     onLoginSuccess(tk, un)
                 } else {
                     val errorBody = response.errorBody()?.string()
-                    errorText = "Код: ${response.code()} | ${response.body()?.error ?: errorBody ?: "Нет токена/юзера"}"
+                    errorText = friendlyError(response.code(), response.body()?.error ?: errorBody)
                 }
             }
             override fun onFailure(call: Call<AuthResponse>, t: Throwable) {
-                isLoading = false; errorText = "Сеть: ${t.message}"
+                isLoading = false; errorText = friendlyNetError(t)
             }
         })
     }
 
     Box(modifier = Modifier.fillMaxSize().background(colors.bg), contentAlignment = Alignment.Center) {
-        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(32.dp),
+        GridBackdrop(accent)
+        Column(modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 24.dp, vertical = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
-            GradientTitle("NikeBoss", 36, accent)
+            NexusMark(40, accent, colors.dim, "ЗАЩИЩЁННЫЙ МЕССЕНДЖЕР")
             Spacer(Modifier.height(6.dp))
-            Text("мессенджер нового уровня", color = colors.dim, fontSize = 13.sp)
-            Spacer(Modifier.height(32.dp))
+            Text("Nova AI · KNOX · свой сервер", color = colors.dim, fontSize = 12.sp)
+            Spacer(Modifier.height(28.dp))
+            Column(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(colors.card.copy(alpha = 0.92f))
+                .border(1.dp, accent.copy(alpha = 0.35f), RoundedCornerShape(24.dp)).padding(20.dp)) {
+            Text(if (isRegister) "Создать аккаунт" else "Вход", color = colors.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(16.dp))
 
             OutlinedTextField(value = username, onValueChange = { username = it.take(32) }, label = { Text("Логин") },
                 singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
@@ -223,19 +274,20 @@ fun LoginScreen(colors: AppColors, onLoginSuccess: (String, String) -> Unit) {
 
             if (errorText.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
-                Text(errorText, color = ErrRed, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                Text(errorText, color = ErrRed, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
 
             Spacer(Modifier.height(24.dp))
             Button(onClick = { submit() }, enabled = !isLoading,
                 colors = ButtonDefaults.buttonColors(containerColor = accent),
                 shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(50.dp)) {
-                if (isLoading) CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
-                else Text(if (isRegister) "Зарегистрироваться" else "Войти", fontSize = 16.sp, color = Color.White)
+                if (isLoading) CircularProgressIndicator(color = onAccent(accent), strokeWidth = 2.dp, modifier = Modifier.size(24.dp))
+                else Text(if (isRegister) "Зарегистрироваться" else "Войти", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = onAccent(accent))
             }
-            Spacer(Modifier.height(16.dp))
+            }
+            Spacer(Modifier.height(20.dp))
             Text(text = if (isRegister) "Уже есть аккаунт? Войти" else "Нет аккаунта? Зарегистрироваться",
-                color = accent, modifier = Modifier.clickable { isRegister = !isRegister; errorText = "" })
+                color = accent, fontSize = 14.sp, modifier = Modifier.clickable { isRegister = !isRegister; errorText = "" }.padding(8.dp))
         }
     }
 }
@@ -243,7 +295,7 @@ fun LoginScreen(colors: AppColors, onLoginSuccess: (String, String) -> Unit) {
 @Composable
 fun DialogRow(d: DialogData, colors: AppColors, onClick: () -> Unit) {
     val accent = colors.accent
-    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.card).clickable { onClick() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(colors.card).border(1.dp, accent.copy(alpha = 0.12f), RoundedCornerShape(18.dp)).clickable { onClick() }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(modifier = Modifier.size(48.dp).clip(CircleShape).background(accent.copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
             if (d.user.avatarUrl != null) AsyncImage(model = d.user.avatarUrl, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize().clip(CircleShape))
             else Text(d.user.avatar ?: "👤", fontSize = 24.sp)
@@ -259,7 +311,7 @@ fun DialogRow(d: DialogData, colors: AppColors, onClick: () -> Unit) {
 @Composable
 fun ChannelRow(channel: Channel, colors: AppColors, onClick: () -> Unit) {
     val accent = colors.accent
-    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.card).clickable { onClick() }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(colors.card).border(1.dp, accent.copy(alpha = 0.12f), RoundedCornerShape(18.dp)).clickable { onClick() }.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(modifier = Modifier.size(48.dp).clip(RoundedCornerShape(14.dp)).background(accent.copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
             Text(channel.icon, fontSize = 20.sp)
         }
@@ -329,23 +381,19 @@ fun MainScreen(token: String, username: String, colors: AppColors, theme: String
         ChatScreen(channel = chosen, colors = colors, accentColor = accent, token = token, currentUsername = username, onBack = { selectedChannel = null })
     } else {
         Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val gridSize = 40.dp.toPx(); val color = accent.copy(alpha = 0.05f)
-                var x = 0f; while (x < size.width) { drawLine(color, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx()); x += gridSize }
-                var y = 0f; while (y < size.height) { drawLine(color, Offset(0f, y), Offset(size.width, y), 1.dp.toPx()); y += gridSize }
-            }
+            GridBackdrop(accent)
             Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
                 Row(modifier = Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    GradientTitle("NikeBoss", 28, accent)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        Text("🔍", fontSize = 22.sp, modifier = Modifier.clickable { showFind = true })
-                        Text("⚙️", fontSize = 24.sp, modifier = Modifier.clickable { showSettings = true })
+                    NexusMark(24, accent, colors.dim)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(modifier = Modifier.size(42.dp).clip(CircleShape).background(colors.card).border(1.dp, accent.copy(alpha = 0.3f), CircleShape).clickable { showFind = true }, contentAlignment = Alignment.Center) { Text("🔍", fontSize = 18.sp) }
+                        Box(modifier = Modifier.size(42.dp).clip(CircleShape).background(colors.card).border(1.dp, accent.copy(alpha = 0.3f), CircleShape).clickable { showSettings = true }, contentAlignment = Alignment.Center) { Text("⚙️", fontSize = 18.sp) }
                     }
                 }
                 LazyRow(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(tabs.size) { index ->
                         val isSelected = selectedTab == index
-                        Box(modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(if (isSelected) accent.copy(alpha = 0.2f) else Color.Transparent).clickable { selectedTab = index }.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        Box(modifier = Modifier.clip(RoundedCornerShape(20.dp)).background(if (isSelected) accent.copy(alpha = 0.18f) else Color.Transparent).border(1.dp, if (isSelected) accent else colors.dim.copy(alpha = 0.25f), RoundedCornerShape(20.dp)).clickable { selectedTab = index }.padding(horizontal = 16.dp, vertical = 8.dp)) {
                             Text(tabs[index], color = if (isSelected) accent else colors.dim, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                         }
                     }
@@ -460,7 +508,7 @@ fun CreateChannelDialog(colors: AppColors, token: String, onDismiss: () -> Unit,
 
 @Composable
 fun SectionCard(colors: AppColors, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.card).padding(16.dp), content = content)
+    Column(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(colors.card).border(1.dp, colors.accent.copy(alpha = 0.12f), RoundedCornerShape(20.dp)).padding(16.dp), content = content)
 }
 
 @Composable
@@ -488,8 +536,10 @@ fun SettingsScreen(token: String, colors: AppColors, theme: String, onThemeChang
     var profileMsg by remember { mutableStateOf("") }
     var passMsg by remember { mutableStateOf("") }
     var showLogoutConfirm by remember { mutableStateOf(false) }
+    var showResetConfirm by remember { mutableStateOf(false) }
+    val resetCtx = LocalContext.current
     val fieldColors = OutlinedTextFieldDefaults.colors(focusedBorderColor = accent)
-    val themes = listOf("light" to "☀️ Светлая", "dark" to "🌙 Тёмная", "neon" to "⚡ Неон", "cyber" to "🟢 Киберпанк", "blood" to "🩸 Кровавая луна")
+    val themes = listOf("light" to "☀️ Светлая", "dark" to "🌙 Тёмная", "neon" to "⚡ Неон", "cyber" to "🟢 Киберпанк", "blood" to "🩸 Кровавая луна", "custom" to "🎛 Свои цвета")
     val avatars = listOf("😎", "🔥", "👑", "🐺", "🦊", "🐱", "🚀", "💀", "⚡", "🎧", "🌙", "👾")
 
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -530,20 +580,37 @@ fun SettingsScreen(token: String, colors: AppColors, theme: String, onThemeChang
         })
     }
 
+    if (showResetConfirm) {
+        AlertDialog(onDismissRequest = { showResetConfirm = false }, containerColor = colors.card, title = { Text("Сбросить настройки?", color = colors.accent) },
+            text = { Text("Тема станет «Неон», цвета KNOX и адрес сервера вернутся к заводским. Адрес сервера применится после перезапуска приложения.", color = colors.text, fontSize = 14.sp) },
+            confirmButton = { TextButton(onClick = { AppSettings.resetAll(resetCtx.filesDir); onThemeChange("neon"); showResetConfirm = false }) { Text("Сбросить", color = ErrRed) } },
+            dismissButton = { TextButton(onClick = { showResetConfirm = false }) { Text("Отмена", color = colors.dim) } })
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(colors.bg)) {
         Column(modifier = Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState()).imePadding().padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("←", fontSize = 24.sp, color = accent, modifier = Modifier.clickable { onBack() }.padding(end = 16.dp))
-                Text("Настройки", color = accent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text("Настройки", color = colors.text, fontSize = 22.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
             }
             Spacer(modifier = Modifier.height(16.dp))
             SectionCard(colors) {
-                Text("ТЕМА", color = colors.dim, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("ТЕМА", color = colors.dim, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Тему можно менять и из KNOX: /set_theme custom", color = colors.dim, fontSize = 11.sp)
                 Spacer(modifier = Modifier.height(12.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { themes.take(3).forEach { (key, label) -> ThemeChip(Modifier.weight(1f), label, theme == key, colors) { onThemeChange(key) } } }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { themes.drop(3).forEach { (key, label) -> ThemeChip(Modifier.weight(1f), label, theme == key, colors) { onThemeChange(key) } }; Spacer(modifier = Modifier.weight(1f)) }
                 }
+            }
+            Spacer(modifier = Modifier.height(16.dp))
+            SectionCard(colors) {
+                Text("СБРОС", color = colors.dim, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text("Вернёт тему, цвета KNOX и адрес сервера к заводским. Аккаунт и чаты не затронуты.", color = colors.dim, fontSize = 11.sp)
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(onClick = { showResetConfirm = true }, colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent), border = BorderStroke(1.dp, ErrRed), shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) { Text("Сбросить настройки", color = ErrRed) }
             }
             Spacer(modifier = Modifier.height(16.dp))
             SectionCard(colors) {

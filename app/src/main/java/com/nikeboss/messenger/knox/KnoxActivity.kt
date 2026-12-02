@@ -77,6 +77,7 @@ class KnoxActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.nikeboss.messenger.AppSettings.init(filesDir)
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
             val err = fatal
@@ -111,6 +112,9 @@ class KnoxActivity : ComponentActivity() {
         session = s
         return s
     }
+
+    fun currentToken(): String =
+        getSharedPreferences("NikeBossSettings", Context.MODE_PRIVATE).getString("token", null) ?: ""
 
     fun currentUsername(): String =
         getSharedPreferences("NikeBossSettings", Context.MODE_PRIVATE).getString("username", "") ?: ""
@@ -202,7 +206,9 @@ private fun TerminalScreen(host: KnoxActivity) {
                     add(KnoxSession.SYS, "Темы: " + TerminalParser.APP_THEMES.joinToString(", "))
                 } else {
                     ctx.getSharedPreferences("NikeBossSettings", Context.MODE_PRIVATE).edit().putString("theme", n).commit()
-                    add(KnoxSession.SYS, "Тема «$n» сохранена. Применится после перезапуска мессенджера.")
+                    com.nikeboss.messenger.ThemeBus.writeTheme(ctx.filesDir, n)
+                    add(KnoxSession.SYS, "Тема «$n» применена. Вернись в мессенджер — она включится сразу.")
+                    if (n == "custom") add(KnoxSession.SYS, "«custom» берёт цвета из /config (/config preset, /config set accent #hex).")
                 }
             }
             is TermCommand.Config -> when (cmd.action) {
@@ -229,6 +235,62 @@ private fun TerminalScreen(host: KnoxActivity) {
                 }
                 "reset" -> saveCfg(NexusConfig(), "Настройки сброшены.")
                 else -> add(KnoxSession.ERR, "Использование: /config show | export | import <json> | set <ключ> <знач> | preset <имя> | reset")
+            }
+            is TermCommand.Local -> {
+                val tk = host.currentToken()
+                val say: (Int, String) -> Unit = { k, t -> ui.post { add(k, t) } }
+                val dir = ctx.filesDir
+                val a = cmd.arg
+                when (cmd.name) {
+                    "/version" -> add(KnoxSession.SYS, "Nexus KNOX 0.3 · сервер: " + com.nikeboss.messenger.BASE_URL)
+                    "/ping" -> scope.launch(Dispatchers.IO) { KnoxOps.ping(com.nikeboss.messenger.BASE_URL, say) }
+                    "/server" -> {
+                        val sub = a.substringBefore(' ').lowercase()
+                        val rest = a.substringAfter(' ', "").trim()
+                        when (sub) {
+                            "", "show" -> add(KnoxSession.SYS, "Сервер: " + com.nikeboss.messenger.BASE_URL)
+                            "set" -> if (rest.startsWith("http://") || rest.startsWith("https://")) {
+                                com.nikeboss.messenger.AppSettings.setServer(dir, rest)
+                                add(KnoxSession.SYS, "Сервер сохранён: ${rest.trimEnd('/')}. Полностью перезапусти мессенджер (смахни из недавних), затем войди/зарегистрируйся на новом сервере.")
+                            } else add(KnoxSession.ERR, "Адрес должен начинаться с http:// или https://")
+                            "test" -> scope.launch(Dispatchers.IO) { KnoxOps.ping(rest.ifEmpty { com.nikeboss.messenger.BASE_URL }, say) }
+                            "reset" -> { java.io.File(dir, "server.txt").delete(); add(KnoxSession.SYS, "Сервер по умолчанию: " + com.nikeboss.messenger.DEFAULT_URL + ". Перезапусти мессенджер.") }
+                            else -> add(KnoxSession.ERR, "Использование: /server [show|set <url>|test [url]|reset]")
+                        }
+                    }
+                    "/chats" -> scope.launch(Dispatchers.IO) { KnoxOps.dialogs(tk, say) }
+                    "/chat" -> {
+                        val sub = a.substringBefore(' ').lowercase()
+                        val rest = a.substringAfter(' ', "").trim()
+                        when (sub) {
+                            "new", "create" -> scope.launch(Dispatchers.IO) { KnoxOps.newChat(tk, rest, say) }
+                            "join" -> scope.launch(Dispatchers.IO) { KnoxOps.joinChat(tk, rest, say) }
+                            "delete", "del" -> scope.launch(Dispatchers.IO) { KnoxOps.deleteChat(tk, rest, say) }
+                            else -> add(KnoxSession.ERR, "Использование: /chat new <название> [private] | join <код> | delete <id>")
+                        }
+                    }
+                    "/dm" -> scope.launch(Dispatchers.IO) { KnoxOps.openDm(tk, a, say) }
+                    "/find" -> scope.launch(Dispatchers.IO) { KnoxOps.find(tk, a, say) }
+                    "/export" -> scope.launch(Dispatchers.IO) {
+                        val json = KnoxOps.export(tk, a, say)
+                        if (json != null) ui.post {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("nexus-export", json))
+                            add(KnoxSession.SYS, "✓ Выгружено ${json.length / 1024} КБ JSON, скопировано в буфер обмена. Для переноса на свой сервер: /move_db <url> <токен>.")
+                        }
+                    }
+                    "/logout" -> {
+                        com.nikeboss.messenger.AppSettings.requestLogout(dir)
+                        add(KnoxSession.SYS, "Выход запрошен: при возврате в мессенджер аккаунт будет закрыт.")
+                    }
+                    "/reset" -> when (a.lowercase()) {
+                        "theme" -> { com.nikeboss.messenger.ThemeBus.writeTheme(dir, "neon"); add(KnoxSession.SYS, "Тема сброшена («neon»).") }
+                        "config" -> { saveCfg(NexusConfig(), "Цвета и вид KNOX сброшены.") }
+                        "server" -> { java.io.File(dir, "server.txt").delete(); add(KnoxSession.SYS, "Сервер сброшен. Перезапусти мессенджер.") }
+                        "all" -> { com.nikeboss.messenger.AppSettings.resetAll(dir); saveCfg(NexusConfig(), "Всё сброшено: тема, вид KNOX, сервер. Аккаунт остался. Перезапусти мессенджер.") }
+                        else -> add(KnoxSession.ERR, "Использование: /reset theme|config|server|all")
+                    }
+                }
             }
             is TermCommand.Remote -> {
                 val s = session
