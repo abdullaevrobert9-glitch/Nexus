@@ -1,0 +1,13 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.apk
+*.jks
+*.keystore
+*.b64
+nova.env
+nexus_backups/
+messenger.db
+uploads/
+__pycache__/
