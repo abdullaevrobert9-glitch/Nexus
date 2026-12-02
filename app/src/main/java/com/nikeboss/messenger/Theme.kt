@@ -45,10 +45,13 @@ object AppSettings {
     @Volatile private var dir: File? = null
     fun init(d: File) { dir = d }
 
-    fun serverUrl(): String = try {
-        val f = File(dir ?: return DEFAULT_URL, "server.txt")
-        if (f.exists()) f.readText().trim().trimEnd('/').ifEmpty { DEFAULT_URL } else DEFAULT_URL
-    } catch (e: Exception) { DEFAULT_URL }
+    fun serverUrl(): String {
+        val d = dir ?: return DEFAULT_URL
+        return try {
+            val f = File(d, "server.txt")
+            if (f.exists()) f.readText().trim().trimEnd('/').ifEmpty { DEFAULT_URL } else DEFAULT_URL
+        } catch (e: Exception) { DEFAULT_URL }
+    }
 
     fun setServer(d: File, url: String) { try { File(d, "server.txt").writeText(url.trim().trimEnd('/')) } catch (e: Exception) { } }
 
